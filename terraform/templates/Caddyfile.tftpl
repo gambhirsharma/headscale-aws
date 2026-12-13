@@ -1,0 +1,24 @@
+{
+	email ${acme_email}
+}
+
+# Port 80: Tailscale's captive-portal probe, ACME challenges, redirect.
+http://${domain_name} {
+	handle /generate_204 {
+		respond 204
+	}
+
+	handle {
+		redir https://{host}{uri} permanent
+	}
+}
+
+# Port 443: automatic Let's Encrypt certificate, then proxy to Headscale.
+# Caddy forwards the WebSocket-style upgrade that the Tailscale control
+# protocol and DERP use without extra configuration.
+${domain_name} {
+	reverse_proxy 127.0.0.1:8080 {
+		header_up True-Client-IP {remote_host}
+		header_up X-Real-IP {remote_host}
+	}
+}

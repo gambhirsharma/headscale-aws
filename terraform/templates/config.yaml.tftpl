@@ -1,0 +1,93 @@
+# Rendered by Terraform. Edit templates/config.yaml.tftpl, not this file.
+# Reference: https://github.com/juanfont/headscale/blob/main/config-example.yaml
+---
+server_url: https://${domain_name}
+
+# Caddy terminates TLS on :443 and proxies to this local listener.
+listen_addr: 127.0.0.1:8080
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+
+# Trust X-Real-IP / X-Forwarded-For only from the local Caddy.
+trusted_proxies:
+  - 127.0.0.1/32
+  - ::1/128
+
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+
+derp:
+  server:
+    # Embedded DERP relay, served on https://${domain_name}/derp via Caddy.
+    enabled: true
+    region_id: 999
+    region_code: "aws"
+    region_name: "AWS ${aws_region}"
+    verify_clients: true
+    stun_listen_addr: "0.0.0.0:3478"
+    private_key_path: /var/lib/headscale/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+    ipv4: ${public_ipv4}
+%{ if use_tailscale_derp ~}
+  urls:
+    - https://controlplane.tailscale.com/derpmap/default
+%{ else ~}
+  urls: []
+%{ endif ~}
+  paths: []
+  auto_update_enabled: true
+  update_frequency: 3h
+
+disable_check_updates: false
+
+node:
+  expiry: 0
+  ephemeral:
+    inactivity_timeout: 30m
+
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+    wal_autocheckpoint: 1000
+
+# TLS is handled by Caddy, so Headscale's built-in ACME client stays off.
+tls_letsencrypt_hostname: ""
+tls_cert_path: ""
+tls_key_path: ""
+
+log:
+  level: info
+  format: text
+
+# Policies are stored in the database and managed with `headscale policy set`.
+# With no policy loaded, every node can reach every other node.
+policy:
+  mode: database
+  path: ""
+
+dns:
+  magic_dns: true
+  base_domain: ${magic_dns_base_domain}
+  override_local_dns: true
+  nameservers:
+    global:
+%{ for ns in dns_nameservers ~}
+      - ${ns}
+%{ endfor ~}
+    split: {}
+  search_domains: []
+  extra_records: []
+
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"
+
+logtail:
+  enabled: false

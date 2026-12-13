@@ -1,0 +1,81 @@
+#!/bin/bash
+# Bootstrap script rendered by Terraform and run once by cloud-init.
+# Log: /var/log/headscale-bootstrap.log
+#
+# Template rule: dollar-brace placeholders are filled in by Terraform;
+# bash variables are always written as plain $VAR.
+set -euxo pipefail
+exec > >(tee -a /var/log/headscale-bootstrap.log) 2>&1
+
+export DEBIAN_FRONTEND=noninteractive
+DATA_DIR=/var/lib/headscale
+DEVICE_LINK=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${data_volume_serial}
+
+# --- 1. Wait for the data volume, format it once, mount it ------------------
+# Terraform attaches the volume after the instance starts, so poll for it.
+for _ in $(seq 1 120); do
+  [ -e "$DEVICE_LINK" ] && break
+  sleep 5
+done
+if [ ! -e "$DEVICE_LINK" ]; then
+  echo "Data volume never appeared at $DEVICE_LINK" >&2
+  exit 1
+fi
+DEVICE=$(readlink -f "$DEVICE_LINK")
+
+# Only format a blank volume. A reattached volume keeps all its state.
+if ! blkid "$DEVICE" >/dev/null 2>&1; then
+  mkfs.ext4 -L headscale-data "$DEVICE"
+fi
+
+mkdir -p "$DATA_DIR"
+UUID=$(blkid -s UUID -o value "$DEVICE")
+if ! grep -q "$UUID" /etc/fstab; then
+  echo "UUID=$UUID $DATA_DIR ext4 defaults,nofail 0 2" >> /etc/fstab
+fi
+systemctl daemon-reload
+mountpoint -q "$DATA_DIR" || mount "$DATA_DIR"
+
+# --- 2. Packages: Caddy from its official repo, sqlite3 for backups ---------
+apt-get update
+apt-get install -y curl gnupg debian-keyring debian-archive-keyring apt-transport-https sqlite3
+
+curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
+  | gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
+  > /etc/apt/sources.list.d/caddy-stable.list
+apt-get update
+apt-get install -y caddy
+
+# --- 3. Headscale from the official .deb (user, systemd unit, CLI) ----------
+curl -fsSL -o /tmp/headscale.deb \
+  "https://github.com/juanfont/headscale/releases/download/v${headscale_version}/headscale_${headscale_version}_linux_${architecture}.deb"
+apt-get install -y /tmp/headscale.deb
+rm -f /tmp/headscale.deb
+
+# Never start Headscale before its data volume is mounted.
+mkdir -p /etc/systemd/system/headscale.service.d
+cat > /etc/systemd/system/headscale.service.d/10-data-volume.conf <<'EOF'
+[Unit]
+RequiresMountsFor=/var/lib/headscale
+EOF
+
+# --- 4. Configuration ------------------------------------------------------
+echo "${headscale_config}" | base64 -d > /etc/headscale/config.yaml
+chown root:headscale /etc/headscale/config.yaml
+chmod 0640 /etc/headscale/config.yaml
+
+echo "${caddyfile}" | base64 -d > /etc/caddy/Caddyfile
+
+chown -R headscale:headscale "$DATA_DIR"
+chmod 0750 "$DATA_DIR"
+
+# --- 5. Start everything ---------------------------------------------------
+systemctl daemon-reload
+# Validate as the service user so no root-owned files land in $DATA_DIR.
+runuser -u headscale -- headscale configtest
+systemctl enable headscale caddy
+systemctl restart headscale
+systemctl restart caddy
+
+echo "Headscale bootstrap finished"
